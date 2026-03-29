@@ -20,7 +20,7 @@ android/app/profile/
 android/app/release/
 
 # =========================
-# IOS (safe to keep even on Windows)
+# IOS
 # =========================
 ios/Pods/
 ios/.symlinks/
@@ -55,3 +55,8 @@ backend/safehorizon.db
 # =========================
 .DS_Store
 Thumbs.db
+
+# =========================
+# ENV FILES (IMPORTANT)
+# =========================
+.env
