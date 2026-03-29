@@ -2,10 +2,10 @@ import 'package:flutter/material.dart';
 import 'package:intl/intl.dart';
 import 'package:geolocator/geolocator.dart';
 import 'package:image_picker/image_picker.dart';
-import 'package:http/http.dart' as http;
 import 'dart:io';
 import 'map_picker_screen.dart';
-import 'utils/app_toast.dart'; // ✅ NEW
+import 'utils/app_toast.dart';
+import 'services/api_service.dart';
 
 class ReportAccidentScreen extends StatefulWidget {
   final String userEmail;
@@ -133,47 +133,40 @@ class _ReportAccidentScreenState extends State<ReportAccidentScreen> {
 
     setState(() => isSubmitting = true);
 
-    final request = http.MultipartRequest(
-      "POST",
-      Uri.parse("http://10.0.2.2:8000/report-accident"),
-    );
-
-    request.fields["user_email"] = widget.userEmail;
-    request.fields["latitude"] = latitude.toString();
-    request.fields["longitude"] = longitude.toString();
-    request.fields["severity"] = severity;
-    request.fields["description"] = descriptionController.text;
-    request.fields["accident_datetime"] = formattedDateTime;
-
-    if (incidentImage != null) {
-      request.files.add(
-        await http.MultipartFile.fromPath("image", incidentImage!.path),
+    try {
+      await ApiService.submitReport(
+        latitude: latitude!,
+        longitude: longitude!,
+        severity: severity,
+        description: descriptionController.text,
+        accidentDatetime: formattedDateTime,
+        image: incidentImage,
       );
+    } catch (e) {
+      debugPrint("Submit error: $e");
+      if (!mounted) return;
+      setState(() => isSubmitting = false);
+      AppToast.show(
+        context,
+        "Failed to submit report",
+        color: Colors.red,
+        icon: Icons.error,
+      );
+      return;
     }
-
-    final response = await request.send();
 
     if (!mounted) return;
 
     setState(() => isSubmitting = false);
 
-    if (response.statusCode == 200) {
-      AppToast.show(
-        context,
-        "Report Submitted ✅",
-        color: Colors.green,
-        icon: Icons.check_circle,
-      );
+    AppToast.show(
+      context,
+      "Report Submitted ✅",
+      color: Colors.green,
+      icon: Icons.check_circle,
+    );
 
-      Navigator.pop(context, true);
-    } else {
-      AppToast.show(
-        context,
-        "Failed to submit report ❌",
-        color: Colors.red,
-        icon: Icons.error,
-      );
-    }
+    Navigator.pop(context, true);
   }
 
   @override

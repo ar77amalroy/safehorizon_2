@@ -11,8 +11,8 @@ import 'services/location_tracking_service.dart';
 import 'services/marker_animation_service.dart';
 import 'services/osrm_service.dart';
 import 'services/zone_service.dart';
+import 'services/risk_alert_service.dart';
 
-// 🟢 NEW: Added the import for the updated model
 import 'models/accident_zone.dart';
 
 class DashboardScreen extends StatefulWidget {
@@ -45,6 +45,62 @@ class _DashboardScreenState extends State<DashboardScreen>
   DateTime? _lastApiCallTime;
 
   List<AccidentZone> _dangerZones = [];
+  String? _lastAnnouncedRisk;
+  DateTime? _lastRiskEval;
+
+  Color _riskColor(String r) {
+    switch (r.toUpperCase()) {
+      case 'LOW':
+        return const Color(0xFF2E7D32);
+      case 'MEDIUM':
+        return const Color(0xFFF9A825);
+      case 'HIGH':
+        return const Color(0xFFEF6C00);
+      case 'VERY_HIGH':
+        return const Color(0xFFC62828);
+      default:
+        return Colors.grey;
+    }
+  }
+
+  String _riskLabel(String r) {
+    switch (r.toUpperCase()) {
+      case 'LOW':
+        return 'Minor';
+      case 'MEDIUM':
+        return 'Major';
+      case 'HIGH':
+      case 'VERY_HIGH':
+        return 'Critical';
+      default:
+        return 'Unknown';
+    }
+  }
+
+  Future<void> _evaluateRisk(LatLng p) async {
+    if (_dangerZones.isEmpty) return;
+    final r = highestRiskAt(p, _dangerZones);
+    if (shouldAlert(r)) {
+      if (_lastAnnouncedRisk != r) {
+        _lastAnnouncedRisk = r;
+        if (!mounted) return;
+        await showRiskPopup(context, r!);
+        await speakAlert(r);
+      }
+    } else {
+      _lastAnnouncedRisk = null;
+    }
+  }
+
+  void _scheduleRiskCheck(LatLng p) {
+    final n = DateTime.now();
+    if (_lastRiskEval != null &&
+        n.difference(_lastRiskEval!).inMilliseconds < 250) {
+      return;
+    }
+    _lastRiskEval = n;
+    Future.microtask(() => _evaluateRisk(p));
+  }
 
   @override
   void initState() {
@@ -59,6 +115,7 @@ class _DashboardScreenState extends State<DashboardScreen>
       final now = DateTime.now();
 
       _animateMarkerTo(rawLocation);
+      _scheduleRiskCheck(rawLocation);
 
       if (_lastApiCallTime == null ||
           now.difference(_lastApiCallTime!).inSeconds >= 4) {
@@ -69,7 +126,7 @@ class _DashboardScreenState extends State<DashboardScreen>
   }
 
   Future<void> _loadDangerZones() async {
-    final zones = await ZoneService.fetchDangerZones();
+    final zones = await ZoneService.fetchZones();
     if (mounted) {
       setState(() {
         _dangerZones = zones;
@@ -186,20 +243,45 @@ class _DashboardScreenState extends State<DashboardScreen>
                   // 🟢 UPDATED: Only show if _showDangerZones is true
                   // ==========================================
                   if (_showDangerZones && _dangerZones.isNotEmpty)
-                    CircleLayer(
-                      // 🟢 FIXED: Added <CircleMarker> type casting
-                      circles: _dangerZones.map<CircleMarker>((zone) {
-                        final isHighRisk = zone.riskLevel == 'High';
-                        return CircleMarker(
-                          point: zone.center,
-                          // 🟢 FIXED: Updated to use radiusMeters.toDouble()
-                          radius: zone.radiusMeters.toDouble(),
-                          useRadiusInMeter: true,
-                          color: isHighRisk
-                              ? Colors.red.withOpacity(0.3)
-                              : Colors.orange.withOpacity(0.3),
-                          borderColor: isHighRisk ? Colors.red : Colors.orange,
+                    PolygonLayer(
+                      polygons: _dangerZones.map((zone) {
+                        final c = _riskColor(zone.riskScore);
+                        return Polygon(
+                          points: zone.polygon,
+                          color: c.withOpacity(0.35),
+                          borderColor: c,
                           borderStrokeWidth: 2,
+                        );
+                      }).toList(),
+                    ),
+
+                  if (_showDangerZones && _dangerZones.isNotEmpty)
+                    MarkerLayer(
+                      markers: _dangerZones.map((zone) {
+                        final label = _riskLabel(zone.riskScore);
+                        final c = _riskColor(zone.riskScore);
+                        return Marker(
+                          point: zone.center,
+                          width: 60,
+                          height: 24,
+                          child: Center(
+                            child: Container(
+                              padding: const EdgeInsets.symmetric(
+                                  horizontal: 6, vertical: 2),
+                              decoration: BoxDecoration(
+                                color: c,
+                                borderRadius: BorderRadius.circular(4),
+                              ),
+                              child: Text(
+                                label,
+                                style: const TextStyle(
+                                  color: Colors.white,
+                                  fontSize: 10,
+                                  fontWeight: FontWeight.bold,
+                                ),
+                              ),
+                            ),
+                          ),
                         );
                       }).toList(),
                     ),
@@ -390,6 +472,34 @@ class _DashboardScreenState extends State<DashboardScreen>
                           mapController.camera.center,
                           mapController.camera.zoom - 1,
                         );
+                      },
+                    ),
+                    const SizedBox(height: 15),
+                    FloatingActionButton(
+                      heroTag: "jumpToZones",
+                      mini: true,
+                      backgroundColor: Colors.orange.shade100,
+                      child: const Icon(Icons.warning_amber_rounded, color: Colors.orange),
+                      onPressed: () {
+                        if (_dangerZones.isNotEmpty) {
+                          setState(() => _isTrackingCamera = false);
+                          mapController.move(_dangerZones.first.center, 14.0);
+                          ScaffoldMessenger.of(context).showSnackBar(
+                            const SnackBar(
+                              content: Text("Jumped to Hotspots"),
+                              duration: Duration(seconds: 1),
+                              behavior: SnackBarBehavior.floating,
+                            ),
+                          );
+                        } else {
+                          ScaffoldMessenger.of(context).showSnackBar(
+                            const SnackBar(
+                              content: Text("No hotspots loaded yet"),
+                              duration: Duration(seconds: 1),
+                              behavior: SnackBarBehavior.floating,
+                            ),
+                          );
+                        }
                       },
                     ),
                     const SizedBox(height: 15),

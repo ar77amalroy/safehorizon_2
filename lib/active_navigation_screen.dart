@@ -9,7 +9,6 @@ import 'package:geolocator/geolocator.dart';
 import 'services/osrm_service.dart';
 import 'services/navigation_assistant.dart';
 import 'services/safety_service.dart';
-import 'models/accident_zone.dart';
 
 // --- CUSTOM TWEEN FOR SMOOTH MOVEMENT ---
 class LatLngTween extends Tween<LatLng> {
@@ -66,10 +65,6 @@ class _ActiveNavigationScreenState extends State<ActiveNavigationScreen>
 
   double _animatedSpeedMps = 0.0;
 
-  // Pinpoint Tracking State
-  MicroHotspot? _activeHotspot;
-  double? _distanceToHotspot;
-
   // Turn-by-Turn State
   late List<RouteStep> _currentRouteSteps;
   int _currentStepIndex = 0;
@@ -118,15 +113,6 @@ class _ActiveNavigationScreenState extends State<ActiveNavigationScreen>
     });
 
     _safetyService.onAlertPopup = _showHazardPopup;
-
-    _safetyService.onHotspotUpdate = (hotspot, distance) {
-      if (mounted) {
-        setState(() {
-          _activeHotspot = hotspot;
-          _distanceToHotspot = distance;
-        });
-      }
-    };
 
     _animationController = AnimationController(
       vsync: this,
@@ -523,30 +509,6 @@ class _ActiveNavigationScreenState extends State<ActiveNavigationScreen>
                 markers: [
                   ..._poiMarkers,
 
-                  if (_activeHotspot != null)
-                    Marker(
-                      point: LatLng(_activeHotspot!.lat, _activeHotspot!.lng),
-                      width: 40,
-                      height: 40,
-                      child: FadeTransition(
-                        opacity: _blinkController,
-                        child: Container(
-                          decoration: BoxDecoration(
-                            color: Colors.red,
-                            shape: BoxShape.circle,
-                            border: Border.all(color: Colors.white, width: 3),
-                            boxShadow: [
-                              BoxShadow(
-                                color: Colors.redAccent.withOpacity(0.8),
-                                blurRadius: 15,
-                                spreadRadius: 5,
-                              ),
-                            ],
-                          ),
-                        ),
-                      ),
-                    ),
-
                   Marker(
                     point: _animatedLocation ?? widget.startLocation,
                     width: 60,
@@ -643,52 +605,6 @@ class _ActiveNavigationScreenState extends State<ActiveNavigationScreen>
               ),
             ),
           ),
-
-          // LIVE DISTANCE TRACKER FOR PINPOINT ACCIDENT COORDINATE
-          if (_activeHotspot != null && _distanceToHotspot != null)
-            Positioned(
-              top: 115,
-              left: 0,
-              right: 0,
-              child: Center(
-                child: Material(
-                  elevation: 8,
-                  borderRadius: BorderRadius.circular(20),
-                  child: Container(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 20,
-                      vertical: 10,
-                    ),
-                    decoration: BoxDecoration(
-                      color: Colors.deepPurple.shade900,
-                      borderRadius: BorderRadius.circular(20),
-                      border: Border.all(
-                        color: Colors.purpleAccent.withOpacity(0.5),
-                      ),
-                    ),
-                    child: Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        const Icon(
-                          Icons.my_location,
-                          color: Colors.white,
-                          size: 20,
-                        ),
-                        const SizedBox(width: 8),
-                        Text(
-                          "${_distanceToHotspot!.toStringAsFixed(0)}m to accident area",
-                          style: const TextStyle(
-                            color: Colors.white,
-                            fontWeight: FontWeight.bold,
-                            fontSize: 15,
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                ),
-              ),
-            ),
 
           // HAZARD BANNER
           if (_isHazardVisible)

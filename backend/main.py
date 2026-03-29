@@ -1,27 +1,34 @@
-from fastapi import FastAPI, Depends, HTTPException, UploadFile, File, Form, Request
+import json
+import os
+from datetime import date, datetime, time
+from typing import List, Optional
+
+from fastapi import Depends, FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
+from sqlalchemy import func
 from sqlalchemy.orm import Session
-import os
-import shutil
+from dotenv import load_dotenv
 
-# 🟢 AI and Math Imports for Prediction
-import pandas as pd
-import numpy as np
-from sklearn.cluster import DBSCAN
-import math
-
-import models, schemas, crud
 from database import engine, SessionLocal
-from email_utils import send_verification_email
 
+# Load environment variables from .env file
+load_dotenv()
 
-# =====================================================
-# CREATE FASTAPI APP
-# =====================================================
-app = FastAPI()
+import models
+import schemas
+from auth_utils import (
+    create_access_token,
+    get_current_admin,
+    get_current_user,
+    get_db,
+    hash_password,
+    verify_password,
+)
+from ml_service import full_pipeline, import_csv_to_db, run_dbscan_zones
 
-# CORS
+app = FastAPI(title="Safe Horizon API", version="2.0.0")
+
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -30,482 +37,468 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# create tables
+UPLOAD_DIR = os.path.join(os.path.dirname(__file__), "uploads")
+os.makedirs(UPLOAD_DIR, exist_ok=True)
+app.mount("/uploads", StaticFiles(directory=UPLOAD_DIR), name="uploads")
+
 models.Base.metadata.create_all(bind=engine)
 
 
-# =====================================================
-# UPLOADS CONFIG
-# =====================================================
-UPLOAD_DIR = "uploads"
-os.makedirs(UPLOAD_DIR, exist_ok=True)
-
-app.mount("/uploads", StaticFiles(directory="uploads"), name="uploads")
-
-
-# =====================================================
-# DATABASE SESSION
-# =====================================================
-def get_db():
+@app.on_event("startup")
+def startup_bootstrap():
     db = SessionLocal()
     try:
-        yield db
+        email = os.getenv("SAFEHORIZON_ADMIN_EMAIL", "admin@safehorizon.com")
+        pw = os.getenv("SAFEHORIZON_ADMIN_PASSWORD", "Admin@123")
+        if not db.query(models.Admin).filter(models.Admin.email == email).first():
+            db.add(
+                models.Admin(
+                    name="System Admin",
+                    email=email,
+                    password_hash=hash_password(pw),
+                )
+            )
+            db.commit()
     finally:
         db.close()
 
 
-# =====================================================
-# GET USER PROFILE
-# =====================================================
-@app.get("/user/{email}")
-def get_user(email: str, db: Session = Depends(get_db)):
+@app.get("/health")
+def health():
+    return {"status": "ok"}
 
-    user = db.query(models.User)\
-        .filter(models.User.email == email)\
-        .first()
 
-    if not user:
-        raise HTTPException(status_code=404, detail="User not found")
+@app.post("/register", response_model=schemas.TokenResponse)
+def register(req: schemas.RegisterRequest, db: Session = Depends(get_db)):
+    if db.query(models.User).filter(models.User.email == req.email).first():
+        raise HTTPException(status_code=409, detail="Email already registered")
+    user = models.User(
+        name=req.name,
+        email=req.email,
+        phone=req.phone,
+        password_hash=hash_password(req.password),
+        role="USER",
+        is_active=True,
+    )
+    db.add(user)
+    db.commit()
+    db.refresh(user)
+    token = create_access_token(req.email, "USER", "user")
+    return schemas.TokenResponse(
+        access_token=token,
+        name=user.name,
+        email=user.email,
+        role=user.role,
+        phone=user.phone,
+    )
 
+
+@app.post("/login", response_model=schemas.TokenResponse)
+def login(req: schemas.LoginRequest, db: Session = Depends(get_db)):
+    user = db.query(models.User).filter(models.User.email == req.email).first()
+    if not user or not verify_password(req.password, user.password_hash):
+        raise HTTPException(status_code=401, detail="Invalid email or password")
+    if not user.is_active:
+        raise HTTPException(status_code=403, detail="Account disabled")
+    token = create_access_token(user.email, user.role, "user")
+    return schemas.TokenResponse(
+        access_token=token,
+        name=user.name,
+        email=user.email,
+        role=user.role,
+        phone=user.phone,
+    )
+
+
+@app.post("/admin/login", response_model=schemas.AdminTokenResponse)
+def admin_login(req: schemas.AdminLoginRequest, db: Session = Depends(get_db)):
+    admin = db.query(models.Admin).filter(models.Admin.email == req.email).first()
+    if not admin or not verify_password(req.password, admin.password_hash):
+        raise HTTPException(status_code=401, detail="Invalid admin credentials")
+    token = create_access_token(admin.email, "admin", "admin")
+    return schemas.AdminTokenResponse(
+        access_token=token,
+        name=admin.name,
+        email=admin.email,
+    )
+
+
+@app.get("/me", response_model=dict)
+def me(user: models.User = Depends(get_current_user)):
     return {
         "name": user.name,
         "email": user.email,
         "phone": user.phone,
-        "profile_image": user.profile_image
+        "profile_image": user.profile_image,
+        "role": user.role,
     }
 
 
-# =====================================================
-# UPLOAD PROFILE IMAGE
-# =====================================================
-@app.post("/upload-profile-image")
-async def upload_profile_image(
-    email: str = Form(...),
-    image: UploadFile = File(...),
-    db: Session = Depends(get_db)
+@app.post("/generate-zones")
+def generate_zones(
+    _: models.Admin = Depends(get_current_admin),
+    db: Session = Depends(get_db),
 ):
-
-    user = db.query(models.User)\
-        .filter(models.User.email == email)\
-        .first()
-
-    if not user:
-        raise HTTPException(status_code=404, detail="User not found")
-
-    filename = f"{email}_{image.filename}"
-    file_location = os.path.join(UPLOAD_DIR, filename)
-
-    with open(file_location, "wb") as buffer:
-        shutil.copyfileobj(image.file, buffer)
-
-    image_path = file_location.replace("\\", "/")
-
-    user.profile_image = image_path
-    db.commit()
-
-    return {
-        "message": "Profile image saved successfully",
-        "image_url": image_path
-    }
-
-
-# =====================================================
-# REGISTER
-# =====================================================
-@app.post("/register")
-async def register(user: schemas.UserCreate, db: Session = Depends(get_db)):
-
-    existing = crud.get_user_by_email(db, user.email)
-
-    if existing and existing.is_verified:
-        raise HTTPException(status_code=409, detail="EMAIL_ALREADY_EXISTS")
-
-    new_user = crud.create_user(
-        db,
-        user.name,
-        user.email,
-        user.phone
-    )
-
-    print("\n==============================")
-    print("OTP FOR:", new_user.email)
-    print("OTP CODE:", new_user.verification_code)
-    print("==============================\n")
-
-    await send_verification_email(
-        new_user.email,
-        new_user.verification_code
-    )
-
-    return {"message": "Verification code generated"}
-
-
-# =====================================================
-# VERIFY EMAIL
-# =====================================================
-@app.post("/verify-email")
-def verify_email(data: schemas.VerifyEmail, db: Session = Depends(get_db)):
-
-    success = crud.verify_email_code(db, data.email, data.code)
-
-    if not success:
-        raise HTTPException(
-            status_code=400,
-            detail="Invalid or expired verification code"
-        )
-
-    return {"message": "Email verified successfully"}
-
-
-# =====================================================
-# SET PASSWORD
-# =====================================================
-@app.post("/set-password")
-def set_password(data: schemas.SetPassword, db: Session = Depends(get_db)):
-
-    success = crud.set_user_password(db, data.email, data.password)
-
-    if not success:
-        raise HTTPException(
-            status_code=400,
-            detail="User not found or email not verified"
-        )
-
-    return {"message": "Password created successfully"}
-
-
-# =====================================================
-# LOGIN
-# =====================================================
-@app.post("/login")
-def login(user: schemas.UserLogin, db: Session = Depends(get_db)):
-
-    db_user = crud.authenticate_user(db, user.email, user.password)
-
-    if not db_user:
-        raise HTTPException(status_code=400, detail="Invalid email or password")
-
-    if not db_user.is_verified:
-        raise HTTPException(status_code=403, detail="Email not verified")
-
-    return {
-        "message": "Login successful",
-        "name": db_user.name,
-        "email": db_user.email,
-        "phone": db_user.phone if db_user.phone else ""
-    }
-
-
-# =====================================================
-# FORGOT PASSWORD FLOW
-# =====================================================
-@app.post("/forgot-password")
-async def forgot_password(data: schemas.ForgotPassword,
-                          db: Session = Depends(get_db)):
-
-    user = crud.generate_reset_code(db, data.email)
-
-    if not user:
-        raise HTTPException(status_code=404, detail="User not found")
-
-    await send_verification_email(user.email, user.verification_code)
-
-    return {"message": "Reset code sent to email"}
-
-
-@app.post("/verify-reset-code")
-def verify_reset_code(data: schemas.VerifyResetCode,
-                      db: Session = Depends(get_db)):
-
-    success = crud.verify_reset_code(db, data.email, data.code)
-
-    if not success:
-        raise HTTPException(status_code=400,
-                            detail="Invalid or expired code")
-
-    return {"message": "Code verified"}
-
-
-@app.post("/reset-password")
-def reset_password(data: schemas.ResetPassword,
-                   db: Session = Depends(get_db)):
-
-    success = crud.reset_password(db, data.email, data.password)
-
-    if not success:
-        raise HTTPException(status_code=400, detail="Reset failed")
-
-    return {"message": "Password reset successful"}
-
-
-# =====================================================
-# DELETE ACCOUNT
-# =====================================================
-@app.delete("/delete-account/{email}")
-def delete_account(email: str, db: Session = Depends(get_db)):
-
-    user = db.query(models.User)\
-        .filter(models.User.email == email)\
-        .first()
-
-    if not user:
-        raise HTTPException(status_code=404, detail="User not found")
-
-    db.query(models.Accident)\
-        .filter(models.Accident.user_email == email)\
-        .delete()
-
-    db.delete(user)
-    db.commit()
-
-    return {"message": "Account deleted successfully"}
-
-
-# =====================================================
-# ACCIDENT REPORT
-# =====================================================
-@app.post("/report-accident")
-async def report_accident(
-    user_email: str = Form(...),
-    latitude: str = Form(...),
-    longitude: str = Form(...),
-    severity: str = Form(...),
-    description: str = Form(""),
-    accident_datetime: str = Form(...),
-    image: UploadFile = File(None),
-    db: Session = Depends(get_db)
-):
-
-    print("🚨 REPORT API HIT")
-
     try:
-        image_path = None
-
-        if image:
-            filename = f"{user_email}_{image.filename}"
-            file_location = os.path.join(UPLOAD_DIR, filename)
-
-            with open(file_location, "wb") as buffer:
-                shutil.copyfileobj(image.file, buffer)
-
-            image_path = file_location.replace("\\", "/")
-
-        accident = models.Accident(
-            user_email=user_email,
-            latitude=latitude,
-            longitude=longitude,
-            severity=severity,
-            description=description,
-            image_path=image_path,
-            accident_datetime=accident_datetime,
-            status="pending"
-        )
-
-        db.add(accident)
-        db.commit()
-        db.refresh(accident)
-
-        print("✅ REPORT SAVED:", accident.id)
-
-        return {
-            "message": "Accident report submitted successfully",
-            "report_id": accident.id,
-            "status": accident.status
-        }
-
+        result = full_pipeline(db)
+        return result
+    except FileNotFoundError as e:
+        raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:
-        print("❌ REPORT FAILED:", str(e))
         raise HTTPException(status_code=500, detail=str(e))
 
 
-# =====================================================
-# USER REPORT STATUS
-# =====================================================
-@app.get("/user/reports/{email}")
-def get_user_reports(email: str, db: Session = Depends(get_db)):
+@app.post("/admin/reimport-csv")
+def reimport_csv_only(
+    _: models.Admin = Depends(get_current_admin),
+    db: Session = Depends(get_db),
+):
+    try:
+        n = import_csv_to_db(db)
+        return {"csv_rows_imported": n}
+    except FileNotFoundError as e:
+        raise HTTPException(status_code=400, detail=str(e))
 
-    reports = db.query(models.Accident)\
-        .filter(models.Accident.user_email == email)\
-        .order_by(models.Accident.id.desc())\
+
+@app.post("/admin/regenerate-zones")
+def regenerate_zones_only(
+    _: models.Admin = Depends(get_current_admin),
+    db: Session = Depends(get_db),
+):
+    return run_dbscan_zones(db)
+
+
+def _zones_to_schema(db: Session) -> List[schemas.ZoneOut]:
+    rows = db.query(models.Zone, models.RiskScore).join(models.RiskScore).all()
+    out: List[schemas.ZoneOut] = []
+    for z, r in rows:
+        poly = json.loads(z.polygon_json)
+        out.append(
+            schemas.ZoneOut(
+                id=z.id,
+                cluster_id=z.cluster_id,
+                centroid_lat=z.centroid_lat,
+                centroid_lon=z.centroid_lon,
+                radius_meters=z.radius_meters,
+                polygon=poly,
+                accident_count=z.accident_count,
+                area_sq_km=z.area_sq_km,
+                risk_score=r.risk_score,
+                density=r.density,
+            )
+        )
+    return out
+
+
+@app.get("/zones", response_model=List[schemas.ZoneOut])
+def list_zones(db: Session = Depends(get_db)):
+    return _zones_to_schema(db)
+
+
+@app.get("/zones/risk-at")
+def risk_at(lat: float, lon: float, db: Session = Depends(get_db)):
+    """Highest-risk octagon zone containing the point (for alerts)."""
+    from ml_service import haversine_m, point_in_octagon
+
+    best = None
+    rows = db.query(models.Zone, models.RiskScore).join(models.RiskScore).all()
+    for z, r in rows:
+        ring = json.loads(z.polygon_json)
+        inside = point_in_octagon(lat, lon, ring)
+        if not inside:
+            continue
+        d = haversine_m(z.centroid_lat, z.centroid_lon, lat, lon)
+        order = {"LOW": 1, "MEDIUM": 2, "HIGH": 3, "VERY_HIGH": 4}
+        if best is None or order.get(r.risk_score, 0) > order.get(best["risk_score"], 0):
+            best = {
+                "zone_id": z.id,
+                "risk_score": r.risk_score,
+                "distance_m": d,
+            }
+    return best or {"risk_score": None, "zone_id": None}
+
+
+@app.post("/report")
+async def create_report(
+    latitude: float = Form(...),
+    longitude: float = Form(...),
+    severity: str = Form(...),
+    description: str = Form(""),
+    accident_datetime: Optional[str] = Form(None),
+    image: Optional[UploadFile] = File(None),
+    user: models.User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    print(f"Received report from {user.email}: {severity} at {latitude},{longitude}")
+    image_path = None
+    if image and image.filename:
+        safe = os.path.basename(image.filename)
+        fname = f"{user.id}_{datetime.utcnow().timestamp()}_{safe}"
+        fpath = os.path.join(UPLOAD_DIR, fname)
+        with open(fpath, "wb") as f:
+            f.write(await image.read())
+        image_path = fpath.replace("\\", "/")
+
+    final_description = f"Date/Time: {accident_datetime}\n{description}" if accident_datetime else description
+
+    rep = models.AccidentReport(
+        user_id=user.id,
+        latitude=latitude,
+        longitude=longitude,
+        severity=severity[:120],
+        description=final_description,
+        image_path=image_path,
+        status="pending",
+    )
+    db.add(rep)
+    db.commit()
+    db.refresh(rep)
+    return {"message": "Report submitted", "report_id": rep.id, "status": rep.status}
+
+
+@app.get("/my-reports")
+def my_reports(
+    user: models.User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    reps = (
+        db.query(models.AccidentReport)
+        .filter(models.AccidentReport.user_id == user.id)
+        .order_by(models.AccidentReport.id.desc())
         .all()
-
-    return reports
-
-
-# =====================================================
-# ADMIN APIs
-# =====================================================
-@app.get("/admin/pending-reports")
-def get_pending_reports(request: Request,
-                        db: Session = Depends(get_db)):
-
-    reports = db.query(models.Accident)\
-        .filter(models.Accident.status == "pending")\
-        .all()
-
-    base_url = str(request.base_url).rstrip("/")
-
-    result = []
-
-    for r in reports:
-        image_url = None
-        if r.image_path:
-            image_url = f"{base_url}/{r.image_path}"
-
-        result.append({
+    )
+    return [
+        {
             "id": r.id,
-            "user_email": r.user_email,
             "latitude": r.latitude,
             "longitude": r.longitude,
             "severity": r.severity,
             "description": r.description,
-            "accident_datetime": r.accident_datetime,
             "status": r.status,
-            "image_url": image_url
-        })
+            "reported_at": r.reported_at.isoformat() if r.reported_at else None,
+            "image_path": r.image_path,
+        }
+        for r in reps
+    ]
 
-    return result
+
+@app.get("/admin/reports")
+def admin_list_reports(
+    _: models.Admin = Depends(get_current_admin),
+    db: Session = Depends(get_db),
+):
+    reps = db.query(models.AccidentReport).order_by(models.AccidentReport.id.desc()).all()
+    return [
+        {
+            "id": r.id,
+            "user_id": r.user_id,
+            "latitude": r.latitude,
+            "longitude": r.longitude,
+            "severity": r.severity,
+            "description": r.description,
+            "status": r.status,
+            "reported_at": r.reported_at.isoformat() if r.reported_at else None,
+            "image_path": r.image_path,
+        }
+        for r in reps
+    ]
 
 
-@app.put("/admin/approve/{report_id}")
-def approve_report(report_id: int, db: Session = Depends(get_db)):
-
-    report = db.query(models.Accident)\
-        .filter(models.Accident.id == report_id)\
-        .first()
-
-    if not report:
+@app.put("/reports/{report_id}/approve")
+def approve_report(
+    report_id: int,
+    _: models.Admin = Depends(get_current_admin),
+    db: Session = Depends(get_db),
+):
+    r = db.query(models.AccidentReport).filter(models.AccidentReport.id == report_id).first()
+    if not r:
         raise HTTPException(status_code=404, detail="Report not found")
-
-    report.status = "approved"
-    db.commit()
-
-    return {"message": "Report approved"}
-
-
-@app.put("/admin/reject/{report_id}")
-def reject_report(report_id: int, db: Session = Depends(get_db)):
-
-    report = db.query(models.Accident)\
-        .filter(models.Accident.id == report_id)\
-        .first()
-
-    if not report:
-        raise HTTPException(status_code=404, detail="Report not found")
-
-    report.status = "rejected"
-    db.commit()
-
-    return {"message": "Report rejected"}
-
-
-# =====================================================
-# 🟢 HELPER: DISTANCE CALCULATOR
-# =====================================================
-def haversine_distance(lat1, lon1, lat2, lon2):
-    R = 6371000  # Radius of Earth in meters
-    phi1, phi2 = math.radians(lat1), math.radians(lat2)
-    delta_phi = math.radians(lat2 - lat1)
-    delta_lambda = math.radians(lon2 - lon1)
-    a = math.sin(delta_phi / 2.0) ** 2 + math.cos(phi1) * math.cos(phi2) * math.sin(delta_lambda / 2.0) ** 2
-    c = 2 * math.atan2(math.sqrt(a), math.sqrt(1 - a))
-    return R * c
-
-# =====================================================
-# 🟢 ACCIDENT-PRONE ZONE PREDICTION API (UPDATED FOR 2-TIER)
-# =====================================================
-@app.get("/api/accident-zones")
-def get_accident_zones(db: Session = Depends(get_db)):
-    # 1. Fetch only approved reports from the database
-    accidents = db.query(models.Accident).filter(models.Accident.status == "approved").all()
-    if not accidents:
-        return []
-
-    # 2. Clean the data
-    data = []
-    for a in accidents:
-        try:
-            data.append({"id": a.id, "lat": float(a.latitude), "lon": float(a.longitude), "severity": a.severity})
-        except ValueError:
-            continue
-            
-    if not data:
-        return []
-            
-    df = pd.DataFrame(data)
-
-    # 3. Assign Risk Weights based exactly on your Flutter app categories
-    severity_weights = {
-        "Critical": 3.0,
-        "Major": 2.0,
-        "Minor": 1.0
-    }
+    r.status = "approved"
     
-    # Map weights. Fill unknown/missing categories with a base value of 1.0
-    df['weight'] = df['severity'].map(severity_weights).fillna(1.0)
+    # Create an AccidentRecord so it contributes to hotspots
+    ar = models.AccidentRecord(
+        latitude=r.latitude,
+        longitude=r.longitude,
+        severity=r.severity,
+        accident_date=r.reported_at.date() if r.reported_at else datetime.utcnow().date(),
+        accident_time=r.reported_at.time() if r.reported_at else datetime.utcnow().time(),
+        source="user_report"
+    )
+    db.add(ar)
+    db.commit()
+    return {"message": "approved"}
 
-    # 4. Run the AI Clustering Algorithm
-    epsilon_in_radians = (300 / 1000) / 6371.0 # 300 meters search radius
-    coords = np.radians(df[['lat', 'lon']].values)
 
-    # Group accidents if there are at least 10 within 300 meters
-    dbscan = DBSCAN(eps=epsilon_in_radians, min_samples=10, algorithm='ball_tree', metric='haversine')
-    df['cluster'] = dbscan.fit_predict(coords)
+@app.put("/reports/{report_id}/reject")
+def reject_report(
+    report_id: int,
+    _: models.Admin = Depends(get_current_admin),
+    db: Session = Depends(get_db),
+):
+    r = db.query(models.AccidentReport).filter(models.AccidentReport.id == report_id).first()
+    if not r:
+        raise HTTPException(status_code=404, detail="Report not found")
+    r.status = "rejected"
+    db.commit()
+    return {"message": "rejected"}
 
-    # 5. Process the results into Zones
-    zones = []
-    for cluster_id in df['cluster'].unique():
-        if cluster_id == -1: 
-            continue # Skip noise (isolated incidents not near others)
 
-        cluster_points = df[df['cluster'] == cluster_id]
-        
-        # Find geographic center of the cluster
-        center_lat = cluster_points['lat'].mean()
-        center_lon = cluster_points['lon'].mean()
-        
-        # Calculate cluster severity score
-        total_score = cluster_points['weight'].sum()
-        accident_count = len(cluster_points)
+def _parse_optional_date(d: Optional[str]):
+    if not d:
+        return None
+    try:
+        return datetime.fromisoformat(d).date()
+    except ValueError:
+        return None
 
-        # Categorize Risk
-        if total_score >= 20: 
-            risk_level = "High"
-        elif total_score >= 10: 
-            risk_level = "Medium"
-        else: 
-            risk_level = "Low"
 
-        # Find the max distance from center to calculate a radius
-        max_dist = 0
-        for _, row in cluster_points.iterrows():
-            dist = haversine_distance(center_lat, center_lon, row['lat'], row['lon'])
-            if dist > max_dist: 
-                max_dist = dist
-                
-        # Buffer of 50m padding. Minimum circle size 150m.
-        radius = max(max_dist + 50, 150) 
+def _parse_optional_time(t: Optional[str]):
+    if not t:
+        return None
+    try:
+        parts = t.split(":")
+        return time(int(parts[0]), int(parts[1]) if len(parts) > 1 else 0)
+    except (ValueError, IndexError):
+        return None
 
-        # --- 🟢 Extract the Micro-Hotspots for this Zone ---
-        micro_hotspots = []
-        for _, row in cluster_points.iterrows():
-            micro_hotspots.append({
-                "hotspot_id": int(row['id']),
-                "lat": float(row['lat']),
-                "lng": float(row['lon']),
-                "severity": row['severity'],
-                "radius_meters": 50 # 50m tight radius for the specific accident point
-            })
 
-        zones.append({
-            "zone_id": int(cluster_id),
-            "center_lat": center_lat,
-            "center_lon": center_lon,
-            "radius_meters": radius,
-            "risk_level": risk_level,
-            "score": int(total_score),
-            "accident_count": int(accident_count),
-            "micro_hotspots": micro_hotspots # <-- Added to the response
-        })
+@app.get("/admin/accidents")
+def list_accidents(
+    _: models.Admin = Depends(get_current_admin),
+    db: Session = Depends(get_db),
+    skip: int = 0,
+    limit: int = 200,
+):
+    q = db.query(models.AccidentRecord).offset(skip).limit(min(limit, 500)).all()
+    return [
+        {
+            "id": a.id,
+            "latitude": a.latitude,
+            "longitude": a.longitude,
+            "severity": a.severity,
+            "accident_date": a.accident_date.isoformat() if a.accident_date else None,
+            "accident_time": str(a.accident_time) if a.accident_time else None,
+            "source": a.source,
+        }
+        for a in q
+    ]
 
-    return zones
+
+@app.post("/admin/accidents")
+def create_accident(
+    body: schemas.AccidentRecordCreate,
+    _: models.Admin = Depends(get_current_admin),
+    db: Session = Depends(get_db),
+):
+    ar = models.AccidentRecord(
+        latitude=body.latitude,
+        longitude=body.longitude,
+        severity=body.severity[:120],
+        accident_date=_parse_optional_date(body.accident_date),
+        accident_time=_parse_optional_time(body.accident_time),
+        source="manual",
+    )
+    db.add(ar)
+    db.commit()
+    db.refresh(ar)
+    return {"id": ar.id}
+
+
+@app.put("/admin/accidents/{accident_id}")
+def update_accident(
+    accident_id: int,
+    body: schemas.AccidentRecordCreate,
+    _: models.Admin = Depends(get_current_admin),
+    db: Session = Depends(get_db),
+):
+    a = db.query(models.AccidentRecord).filter(models.AccidentRecord.id == accident_id).first()
+    if not a:
+        raise HTTPException(status_code=404, detail="Not found")
+    a.latitude = body.latitude
+    a.longitude = body.longitude
+    a.severity = body.severity[:120]
+    a.accident_date = _parse_optional_date(body.accident_date)
+    a.accident_time = _parse_optional_time(body.accident_time)
+    db.commit()
+    return {"message": "updated"}
+
+
+@app.delete("/admin/accidents/{accident_id}")
+def delete_accident(
+    accident_id: int,
+    _: models.Admin = Depends(get_current_admin),
+    db: Session = Depends(get_db),
+):
+    a = db.query(models.AccidentRecord).filter(models.AccidentRecord.id == accident_id).first()
+    if not a:
+        raise HTTPException(status_code=404, detail="Not found")
+    db.delete(a)
+    db.commit()
+    return {"message": "deleted"}
+
+
+@app.get("/admin/analytics", response_model=schemas.AnalyticsSummary)
+def analytics(
+    _: models.Admin = Depends(get_current_admin),
+    db: Session = Depends(get_db),
+):
+    total_accidents = db.query(func.count(models.AccidentRecord.id)).scalar() or 0
+    zones_total = db.query(func.count(models.Zone.id)).scalar() or 0
+    high_risk = (
+        db.query(func.count(models.RiskScore.id))
+        .filter(models.RiskScore.risk_score.in_(["HIGH", "VERY_HIGH"]))
+        .scalar()
+        or 0
+    )
+    pending = (
+        db.query(func.count(models.AccidentReport.id))
+        .filter(models.AccidentReport.status == "pending")
+        .scalar()
+        or 0
+    )
+    return schemas.AnalyticsSummary(
+        total_accidents=int(total_accidents),
+        high_risk_zones=int(high_risk),
+        pending_reports=int(pending),
+        zones_total=int(zones_total),
+    )
+
+
+@app.get("/admin/zones", response_model=List[schemas.ZoneOut])
+def admin_zones(
+    _: models.Admin = Depends(get_current_admin),
+    db: Session = Depends(get_db),
+):
+    return _zones_to_schema(db)
+
+
+@app.delete("/users/me")
+def delete_my_account(
+    user: models.User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    db.query(models.AccidentReport).filter(
+        models.AccidentReport.user_id == user.id
+    ).delete()
+    db.delete(user)
+    db.commit()
+    return {"message": "deleted"}
+
+
+@app.post("/upload-profile-image")
+async def upload_profile_image(
+    email: str = Form(...),
+    image: UploadFile = File(...),
+    db: Session = Depends(get_db),
+    user: models.User = Depends(get_current_user),
+):
+    if user.email != email:
+        raise HTTPException(status_code=403, detail="Forbidden")
+    safe = os.path.basename(image.filename or "img")
+    fname = f"{user.id}_{safe}"
+    fpath = os.path.join(UPLOAD_DIR, fname)
+    with open(fpath, "wb") as f:
+        f.write(await image.read())
+    user.profile_image = fpath.replace("\\", "/")
+    db.commit()
+    return {"image_url": user.profile_image}

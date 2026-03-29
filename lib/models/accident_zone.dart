@@ -1,72 +1,54 @@
 import 'package:latlong2/latlong.dart';
 
-class MicroHotspot {
-  final int id;
-  final double lat;
-  final double lng;
-  final String severity;
-  final int radiusMeters;
-
-  MicroHotspot({
-    required this.id,
-    required this.lat,
-    required this.lng,
-    required this.severity,
-    required this.radiusMeters,
-  });
-
-  factory MicroHotspot.fromJson(Map<String, dynamic> json) {
-    return MicroHotspot(
-      id: int.tryParse(json['hotspot_id']?.toString() ?? '0') ?? 0,
-      lat: double.tryParse(json['lat']?.toString() ?? '0.0') ?? 0.0,
-      lng: double.tryParse(json['lng']?.toString() ?? '0.0') ?? 0.0,
-      severity: json['severity']?.toString() ?? "Minor",
-      radiusMeters:
-          int.tryParse(
-            json['radius_meters']?.toString().split('.').first ?? '50',
-          ) ??
-          50,
-    );
-  }
-}
-
 class AccidentZone {
-  final int zoneId;
-  final double centerLat;
-  final double centerLon;
-  final int radiusMeters;
-  final String riskLevel;
-  final List<MicroHotspot> microHotspots;
-  final LatLng center;
+  final int id;
+  final int clusterId;
+  final double centroidLat;
+  final double centroidLon;
+  final double radiusMeters;
+  final String riskScore;
+  final int accidentCount;
+  final double areaSqKm;
+  final double density;
+  final List<LatLng> polygon;
 
   AccidentZone({
-    required this.zoneId,
-    required this.centerLat,
-    required this.centerLon,
+    required this.id,
+    required this.clusterId,
+    required this.centroidLat,
+    required this.centroidLon,
     required this.radiusMeters,
-    required this.riskLevel,
-    required this.microHotspots,
-  }) : center = LatLng(centerLat, centerLon);
+    required this.riskScore,
+    required this.accidentCount,
+    required this.areaSqKm,
+    required this.density,
+    required this.polygon,
+  });
+
+  LatLng get center => LatLng(centroidLat, centroidLon);
 
   factory AccidentZone.fromJson(Map<String, dynamic> json) {
-    var list = json['micro_hotspots'] as List? ?? [];
-    List<MicroHotspot> hotspotList = list
-        .map((i) => MicroHotspot.fromJson(i as Map<String, dynamic>))
+    final poly = json['polygon'] as List<dynamic>? ?? [];
+    final pts = poly
+        .map((p) {
+          final e = p as List<dynamic>;
+          return LatLng(
+            (e[0] as num).toDouble(),
+            (e[1] as num).toDouble(),
+          );
+        })
         .toList();
-
     return AccidentZone(
-      zoneId: int.tryParse(json['zone_id']?.toString() ?? '0') ?? 0,
-      centerLat:
-          double.tryParse(json['center_lat']?.toString() ?? '0.0') ?? 0.0,
-      centerLon:
-          double.tryParse(json['center_lon']?.toString() ?? '0.0') ?? 0.0,
-      radiusMeters:
-          int.tryParse(
-            json['radius_meters']?.toString().split('.').first ?? '150',
-          ) ??
-          150,
-      riskLevel: json['risk_level']?.toString() ?? "Medium",
-      microHotspots: hotspotList,
+      id: json['id'] as int,
+      clusterId: json['cluster_id'] as int,
+      centroidLat: (json['centroid_lat'] as num).toDouble(),
+      centroidLon: (json['centroid_lon'] as num).toDouble(),
+      radiusMeters: (json['radius_meters'] as num).toDouble(),
+      riskScore: json['risk_score']?.toString() ?? 'MEDIUM',
+      accidentCount: json['accident_count'] as int,
+      areaSqKm: (json['area_sq_km'] as num).toDouble(),
+      density: (json['density'] as num).toDouble(),
+      polygon: pts,
     );
   }
 }

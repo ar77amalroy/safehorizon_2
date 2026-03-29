@@ -3,7 +3,6 @@ import 'package:shared_preferences/shared_preferences.dart'; // 🟢 Added
 import 'services/api_service.dart';
 import 'register_screen.dart';
 import 'dashboard_screen.dart';
-import 'admin_screen.dart';
 import 'forgot_password_screen.dart';
 
 // 🟢 Modified main to be async and check login status
@@ -91,17 +90,16 @@ class _LoginScreenState extends State<LoginScreen> {
 
     setState(() => _isLoading = false);
 
-    if (result != null && result["message"] == "Login successful") {
-      String name = result["name"];
-      String userEmail = result["email"];
-      String? userPhone = result["phone"];
+    if (result != null && result["access_token"] != null) {
+      String name = result["name"]?.toString() ?? "User";
+      String userEmail = result["email"]?.toString() ?? "";
+      String? userPhone = result["phone"]?.toString();
 
-      // 🟢 NEW: Save session data locally
       final prefs = await SharedPreferences.getInstance();
       await prefs.setBool('isLoggedIn', true);
       await prefs.setString('userName', name);
       await prefs.setString('userEmail', userEmail);
-      await prefs.setString('userPhone', userPhone ?? "");
+      await prefs.setString("userPhone", userPhone ?? "");
 
       ScaffoldMessenger.of(
         context,
@@ -117,12 +115,6 @@ class _LoginScreenState extends State<LoginScreen> {
             userEmail: userEmail,
             userPhone: userPhone,
           ),
-        ),
-      );
-    } else if (result?["error"] == "not_verified") {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text("Verify your email and create password first 📧"),
         ),
       );
     } else {

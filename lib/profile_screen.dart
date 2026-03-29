@@ -37,13 +37,13 @@ class _ProfileScreenState extends State<ProfileScreen> {
   @override
   void initState() {
     super.initState();
-    reportsFuture = ApiService.getUserReports(widget.email);
+    reportsFuture = ApiService.getUserReports();
     loadProfile();
   }
 
   // ================= LOAD PROFILE =================
   Future<void> loadProfile() async {
-    final data = await ApiService.getUserProfile(widget.email);
+    final data = await ApiService.getMe();
 
     if (data != null && mounted) {
       setState(() {
@@ -124,6 +124,7 @@ class _ProfileScreenState extends State<ProfileScreen> {
 
   // ================= CLEAR SESSION =================
   Future<void> clearSession() async {
+    await ApiService.clearToken();
     final prefs = await SharedPreferences.getInstance();
     await prefs.clear();
   }
@@ -132,7 +133,7 @@ class _ProfileScreenState extends State<ProfileScreen> {
   Future<void> deleteAccount() async {
     setState(() => deletingAccount = true);
 
-    bool success = await ApiService.deleteAccount(widget.email);
+    bool success = await ApiService.deleteAccount();
 
     if (!mounted) return;
 

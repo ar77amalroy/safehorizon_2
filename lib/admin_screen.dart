@@ -57,10 +57,9 @@ class _AdminScreenState extends State<AdminScreen> {
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    /// IMAGE
-                    if (report["image_url"] != null)
+                    if (report["image_path"] != null)
                       Image.network(
-                        report["image_url"],
+                        "${ApiService.baseUrl}/${report["image_path"]}",
                         height: 200,
                         width: double.infinity,
                         fit: BoxFit.cover,
@@ -75,7 +74,7 @@ class _AdminScreenState extends State<AdminScreen> {
                           Text(
                             "Location: ${report["latitude"]}, ${report["longitude"]}",
                           ),
-                          Text("Date: ${report["accident_datetime"]}"),
+                          Text("Reported: ${report["reported_at"] ?? ""}"),
                           Text("Description: ${report["description"] ?? ""}"),
 
                           const SizedBox(height: 10),
